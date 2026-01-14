@@ -1,0 +1,103 @@
+pipeline {
+    agent { label 'jappbuildserver1' }
+
+    tools {
+        jdk 'Java11'
+        maven 'Maven3.9'
+    }
+
+    environment {
+        APP_NAME = "BankingApp-pipeline"
+        RELEASE = "1.0.0"
+        IMAGE_TAG = "${RELEASE}-${BUILD_NUMBER}"
+    }
+
+    stages {
+        stage('Cleanup Workspace') {
+            steps {
+                cleanWs()
+            }
+        }
+
+        stage('SCM Checkout') {
+            steps {
+                git branch: 'master', credentialsId: 'github', url: 'https://github.com/Singhnyasa/BankingApp.git'
+            }
+        }
+
+        stage('Build Application') {
+            steps {
+                sh 'mvn clean package'
+            }
+        }
+
+        stage('Run Tests') {
+            steps {
+                sh 'mvn test'
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                script {
+                    withSonarQubeEnv('sonarqube') {
+                        sh 'mvn sonar:sonar'
+                    }
+                }
+            }
+        }
+
+        stage('Build and Push Docker Image') {
+            steps {
+                script {
+                    def appNameLower = APP_NAME.toLowerCase()
+                    def imageName = "nyasa/${appNameLower}"
+                    def fullImageTag = "${imageName}:${IMAGE_TAG}"
+
+                    echo "Building Docker image: ${fullImageTag}"
+                    docker.build(fullImageTag)
+
+                    withCredentials([usernamePassword(credentialsId: 'Docker', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
+                        sh """
+                            echo "${DOCKER_PASS}" | docker login -u "${DOCKER_USER}" --password-stdin
+                            docker push ${fullImageTag}
+                            docker tag ${fullImageTag} ${imageName}:latest
+                            docker push ${imageName}:latest
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to Kubernetes Dev Environment') {
+            steps {
+                script {
+                    sshPublisher(publishers: [
+                        sshPublisherDesc(
+                            configName: 'Kubernetes',
+                            transfers: [
+                                sshTransfer(
+                                    cleanRemote: false,
+                                    excludes: '',
+                                    execCommand: 'kubectl apply -f kubernetesdeploy.yaml',
+                                    execTimeout: 120000,
+                                    flatten: false,
+                                    makeEmptyDirs: false,
+                                    noDefaultExcludes: false,
+                                    patternSeparator: '[, ]+',
+                                    remoteDirectory: '.',
+                                    remoteDirectorySDF: false,
+                                    removePrefix: '',
+                                    sourceFiles: '*.yaml'
+                                )
+                            ],
+                            usePromotionTimestamp: false,
+                            useWorkspaceInPromotion: false,
+                            verbose: false
+                        )
+                    ])
+                }
+            }
+        }
+    }
+}
